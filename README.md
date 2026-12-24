@@ -8,7 +8,7 @@ an Ansible role that installs a small script and a systemd timer on your VPS. if
 
 i wrote this for my Minecraft server after my hosting provider changed its IP and i couldn’t get back in. at all
 
-and the funny thing is, even if i know exactly which command i want to run on the server, i still need to get into the server to run it
+i also had a problem with `eth0`. it would lose its network settings, and there went my SSH connection again
 
 say the new IP is already in Netplan and everything works. then one day i’m updating packages, `systemd-networkd` restarts and the default route disappears. my first thought is to SSH in and run `sudo netplan apply`
 
