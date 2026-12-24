@@ -1,29 +1,67 @@
 # ansible-role-network-guard
 
-Роль следит за статическими IPv4-адресами и маршрутами по умолчанию в основной таблице Linux. Она не редактирует YAML Netplan и не проверяет доступность интернета, DNS или SSH.
+English · [Русский](README.ru.md)
 
-**Перед включением обеспечьте доступ к консоли VPS.** При восстановлении `netplan apply` применяет всю конфигурацию машины и может оборвать SSH. Автоматического отката нет. Не запускайте одновременно с другим механизмом восстановления. Роль заменяет одноимённые файлы прежнего guard на месте, включая network-guard.timer, network-guard.service, /usr/local/sbin/network-guard и 90-network-guard.conf.
+an Ansible role that installs a small script and a systemd timer on your VPS. if the static IPv4 address or the default route disappears, the server can reapply its own Netplan configuration
 
-## Требования
+## why
 
-- Контроллер с ansible-core 2.16+ (локальный прогон на 2.21.6). Запуск от root через become.
-- Целевая среда — Linux с systemd, активным systemd-networkd, Netplan v2 с командой `netplan get`, iproute2 с JSON, /usr/bin/python3 с PyYAML. Пакеты заранее устанавливает оператор. Для опции needrestart нужны /usr/sbin/needrestart, /etc/needrestart/conf.d и Perl.
-- Только простые Ethernet-профили с именами реальных интерфейсов. В ручном режиме перечислите **все** профили. Для каждого нужен один статический IPv4 CIDR и один маршрут по умолчанию через шлюз в той же подсети. Используйте разные метрики (0 при отсутствии metric). Допускаются nameservers, optional, renderer networkd и выключенные dhcp4/dhcp6.
-- Не подходят DHCP, /31 и /32, gateway4, on-link, шаблоны имён, дополнительные маршруты, заданные IPv6-адреса, мосты, VLAN и policy routing. Не используйте при внешнем управлении маршрутами или наличии других сетевых менеджеров. Роль не выявляет все внешние правила и ручные настройки networkd.
-- Поддерживается точный `match.macaddress`, если MAC уникален среди сетевых интерфейсов, а имя профиля, фактическое имя и `set-name` (если задан) совпадают. Проверяются стандартные правила IPv4 local/main/default. Неизвестный формат вывода iproute2 блокирует восстановление.
+i wrote this for my Minecraft server after my hosting provider changed its IP and i couldn’t get back in. at all
 
-## Быстрый старт
+and the funny thing is, even if i know exactly which command i want to run on the server, i still need to get into the server to run it
 
-Из корня вашего Ansible-проекта добавьте роль в каталог `roles/`.
+say the new IP is already in Netplan and everything works. then one day i’m updating packages, `systemd-networkd` restarts and the default route disappears. my first thought is to SSH in and run `sudo netplan apply`
+
+great. how do i SSH in?
+
+so i figured i’d put that check on the server while i still had access. it already knows which address and route it’s supposed to have. it can check whether they’re there and try to bring them back on its own
+
+**if the provider changes my IP again, the script has no way of knowing the new one.** i still need to get it from the provider, update the network configuration through their console if needed, then rerun the role once the connection works
+
+the first version had one interface name hardcoded for one VPS. then i wanted the same thing on my other servers, so i pulled it out of the Minecraft playbook
+
+there’s one distinction i care about here. if the route is **missing**, i want the server to try putting it back. if there’s a **different** route, i’d like to know who put it there before my script decides to change anything
+
+## what happens on the server
+
+Ansible checks the live network against Netplan while SSH still works. it saves the expected addresses, gateways and metrics in `/etc/network-guard.json`. the script runs locally from then on. it doesn’t need the Ansible controller, DNS or a public IP to ping
+
+1. the timer first runs 90 seconds after boot, or immediately if you enable it later. the next check runs a minute after the previous one finishes.
+2. if an address or default route is missing, the script waits 10 seconds and checks again. sometimes the network is just being reconfigured.
+3. if it’s still missing and the configuration still matches, the script runs `netplan apply` and checks again five seconds later.
+
+a conflicting address or route, a down link, an unsupported profile or a failed inspection stops recovery. `flock` prevents overlapping runs. attempts are at least five minutes apart, even if the last one failed. the timestamp lives in `/run/network-guard.lock` until reboot. systemd limits each run to 240 seconds
+
+**make sure you can open your provider’s console first.** `netplan apply` applies the whole machine’s configuration and can disconnect SSH. there’s no automatic rollback. disable any competing recovery script and check for existing files named `network-guard` before installing
+
+## will it work on my VPS?
+
+i’d start with these three commands
+
+```sh
+sudo netplan get
+ip -4 addr
+ip -4 route show table main default
+```
+
+- each Ethernet profile needs one static IPv4 address and one default route in `routes`, with a gateway in the same subnet. use distinct metrics across interfaces. an omitted metric counts as zero.
+- the profile name, interface name and optional `set-name` must match. an exact `match.macaddress` is fine if it belongs to exactly one interface.
+- the role expects the standard IPv4 rules for `local`, `main` and `default`. DHCP, /31 and /32, `gateway4`, `on-link`, explicit IPv6 addresses, extra routes, bridges, VLANs and policy routing are outside its scope. avoid using it alongside another network manager or custom networkd overrides. the script can’t detect every external change.
+
+you’ll need ansible-core 2.16+ on the controller (tested with 2.21.6). the VPS needs root access via `become`, systemd, active `systemd-networkd`, Netplan with `netplan get`, iproute2 with JSON output and PyYAML available to `/usr/bin/python3`. the role doesn’t install packages
+
+## installation
+
+from the root of your Ansible project
 
 ```sh
 git submodule add https://github.com/MakStashkevich/ansible-role-network-guard.git roles/ansible-role-network-guard
 git add .gitmodules roles/ansible-role-network-guard
 ```
 
-Закоммитьте изменения в проекте. После клонирования проекта выполните `git submodule update --init --recursive`.
+commit the submodule and `.gitmodules`. after cloning the project, run `git submodule update --init --recursive`
 
-Создайте `guard.yml` рядом с каталогом `roles/`. В inventory укажите группу `vps`.
+put `guard.yml` next to the `roles/` directory and add your servers to the `vps` group in `inventory.yml`
 
 ```yaml
 - hosts: vps
@@ -39,17 +77,20 @@ ansible-playbook -i inventory.yml guard.yml --check
 ansible-playbook -i inventory.yml guard.yml
 ```
 
-Сначала проверьте результат первой команды. Вторая команда устанавливает скрипт и включает таймер. При необходимости ограничьте запуск одним сервером через `--limit`.
+the first command reads the live network even in check mode. review the result before running the second one. installation requires a healthy network. i’d try one host first with `--limit`
 
-## Настройки
+## settings
 
-По умолчанию `network_guard_interfaces: auto` читает все Ethernet-профили из Netplan во время установки. Guard сохраняет проверенные адреса, шлюзы и метрики в /etc/network-guard.json. Каждая проверка сверяет их с текущим Netplan. Изменение адресного плана требует нового запуска роли на исправной сети.
+| variable | default | what it does |
+|---|---|---|
+| `network_guard_enabled` | `true` | install the guard. set to `false` to remove it |
+| `network_guard_interfaces` | `auto` | read all Ethernet profiles from Netplan at install time |
+| `network_guard_grace_seconds` | `10` | wait before checking again (1–60 seconds) |
+| `network_guard_cooldown_seconds` | `300` | minimum time between recovery attempts (at least 60 seconds) |
+| `network_guard_defer_networkd` | `false` | ask needrestart to leave systemd-networkd running during upgrades |
+| `network_guard_skip_unsupported` | `false` | set to `true` to skip installation if the network check fails. existing files and timer stay as they are |
 
-При `network_guard_skip_unsupported: true` ошибка проверки сети пропускает установку и оставляет прежние файлы и таймер без изменений. По умолчанию ошибка останавливает play. Явное `network_guard_enabled: false` удаляет защиту для всего хоста. Для общего VPS согласуйте значения во всех проектах, иначе следующий деплой может вернуть защиту.
-
-### Ручной выбор адресов
-
-Замените демонстрационные значения данными из `netplan get`, `ip -4 addr` и `ip -4 route show table main default`.
+if you want to specify the addresses yourself, list **every** Ethernet profile. these values have to match what’s already on the server. the role never edits Netplan YAML
 
 ```yaml
 - hosts: vps
@@ -68,27 +109,30 @@ ansible-playbook -i inventory.yml guard.yml
       network_guard_defer_networkd: false
 ```
 
-Для второго профиля добавьте на одном уровне с ens3, например, `ens4: {address: 198.51.100.2/24, gateway: 198.51.100.1, metric: 200}`.
+for a second interface add, for example, `ens4: {address: 198.51.100.2/24, gateway: 198.51.100.1, metric: 200}` alongside `ens3`
 
-Сначала выполните `ansible-playbook -i inventory.yml guard.yml --check`. Проверка читает живую сеть даже в check mode. Установка требует исправного состояния. При ошибке проверки предыдущая установка остаётся на месте. Для применения повторите без --check.
+if you enable `network_guard_defer_networkd`, you’ll need `/usr/sbin/needrestart`, `/etc/needrestart/conf.d` and Perl. the role validates the override with Perl. other tools can still restart networkd. schedule a manual restart during maintenance after upgrades. setting this back to `false` removes the override
 
-При `network_guard_defer_networkd: true` роль устанавливает проверенный через Perl override для needrestart. Планируйте ручной перезапуск systemd-networkd после обновлений в окно обслуживания. Опция не блокирует перезапуски другими инструментами. Значение false удаляет override.
-
-## Поведение и отключение
-
-Таймер запускается через 90 секунд после загрузки (или сразу при позднем включении), затем через минуту после завершения проверки. Guard берёт неблокирующий flock, сверяет Netplan и состояние интерфейсов. Конфликтующий адрес, неожиданный default, отсутствие линка, ошибка команды или неподдерживаемый профиль останавливают проверку до применения. При пропаже адреса или маршрута guard ждёт 1–60 секунд (по умолчанию 10), повторяет проверку и при сохранении проблемы применяет Netplan. Через 5 секунд проверяет результат. Пауза между началами попыток — минимум 60 секунд, по умолчанию 300, включая неудачные попытки. Метка в /run/network-guard.lock сохраняется до перезагрузки. Сервис ограничен 240 секундами.
+## logs and removal
 
 ```sh
 systemctl list-timers network-guard.timer
 journalctl -u network-guard.service -n 50
-sudo systemctl disable --now network-guard.timer
 ```
 
-Последняя команда останавливает будущие проверки. Уже выполняющаяся проверка может завершить восстановление. Для удаления запустите `ansible-playbook -i inventory.yml guard.yml -e '{"network_guard_enabled":false}'`. Роль отключит таймер, дождётся завершения сервиса и удалит файлы, включая override. Перед плановым изменением сети отключите роль и обновите ожидаемые параметры перед повторным включением.
+to stop future checks, run `sudo systemctl disable --now network-guard.timer`. a check already in progress can still finish
 
-## Локальные тесты
+to remove the timer, service, script, saved configuration and needrestart override, run
 
-Для запуска тестов нужны Make, Perl и Python 3.11+.
+```sh
+ansible-playbook -i inventory.yml guard.yml -e '{"network_guard_enabled":false}'
+```
+
+the role waits for an active check to finish. if you’re changing the network, remove the guard first and reinstall it once the new configuration works. if several projects deploy to the same VPS, keep their settings in sync or the next deploy may turn it back on
+
+## tests
+
+you’ll need Make, Perl and Python 3.11+
 
 ```sh
 python3 -m venv .venv
@@ -97,4 +141,4 @@ python -m pip install ansible-core PyYAML
 make check
 ```
 
-Запускаются syntax-check, unittest и шесть прогонов Ansible с временными путями. Проверяются операции с файлами, синтаксис Perl, повторная установка и удаление. Системные и сетевые команды подменены. Тесты не подтверждают работу реальных таймеров, совместимость вывода конкретной версии Netplan/iproute2 или восстановление связи на VPS.
+`make check` runs a syntax check, unit tests and six Ansible runs in a temporary directory. it checks file changes, Perl syntax, repeated installation and removal. network commands and systemd are mocked. actual recovery on a live VPS is a separate test
