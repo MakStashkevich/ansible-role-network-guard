@@ -1,0 +1,9 @@
+[Unit]
+Description=Check static IPv4 configuration and recover missing addresses or routes
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/network-guard
+TimeoutStartSec=240s
+UMask=0077

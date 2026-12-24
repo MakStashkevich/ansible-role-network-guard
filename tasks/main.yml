@@ -1,0 +1,122 @@
+---
+- name: Check role switches
+  ansible.builtin.assert:
+    that:
+      - network_guard_enabled is boolean
+      - network_guard_skip_unsupported is boolean
+      - network_guard_defer_networkd is boolean
+
+- name: Validate merged Netplan and live network without recovery
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -c
+      - "{{ lookup('ansible.builtin.file', role_path + '/files/guard.py') }}"
+      - --validate
+    stdin: "{{ {'interfaces': network_guard_interfaces, 'grace': network_guard_grace_seconds, 'cooldown': network_guard_cooldown_seconds} | to_json }}"
+  changed_when: false
+  check_mode: false
+  register: network_guard_probe
+  when: network_guard_enabled
+  failed_when: network_guard_probe.rc != 0 and not network_guard_skip_unsupported
+
+- name: Report unsupported network without modifying guard files
+  ansible.builtin.debug:
+    msg: "Skipping network guard. {{ network_guard_probe.stderr_lines | default([]) | last | default('Preflight failed') }}"
+  when: network_guard_enabled and network_guard_probe.rc != 0
+
+- name: Install checked guard
+  when: network_guard_enabled and network_guard_probe.rc == 0
+  block:
+    - name: Require needrestart when requested
+      ansible.builtin.command: /usr/bin/test -x /usr/sbin/needrestart
+      changed_when: false
+      check_mode: false
+      when: network_guard_defer_networkd
+
+    - name: Install recovery configuration
+      ansible.builtin.copy:
+        dest: /etc/network-guard.json
+        mode: '0600'
+        content: "{{ network_guard_probe.stdout | from_json | to_nice_json }}"
+
+    - name: Install guard
+      ansible.builtin.copy:
+        src: guard.py
+        dest: /usr/local/sbin/network-guard
+        mode: '0755'
+
+    - name: Install systemd units
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        mode: '0644'
+      loop:
+        - network-guard.service
+        - network-guard.timer
+      register: network_guard_units
+
+    - name: Enable periodic checks
+      ansible.builtin.systemd_service:
+        name: network-guard.timer
+        daemon_reload: true
+        enabled: true
+        state: "{{ 'restarted' if network_guard_units.changed else 'started' }}"
+      when: not ansible_check_mode
+
+- name: Remove guard
+  when: not network_guard_enabled
+  block:
+    - name: Look for installed timer
+      ansible.builtin.stat:
+        path: /etc/systemd/system/network-guard.timer
+      register: network_guard_timer
+
+    - name: Disable periodic checks
+      ansible.builtin.systemd_service:
+        name: network-guard.timer
+        enabled: false
+        state: stopped
+      when: network_guard_timer.stat.exists
+
+    - name: Wait for running check to finish
+      ansible.builtin.command: systemctl show -p ActiveState --value network-guard.service
+      register: network_guard_status
+      until: network_guard_status.stdout in ['inactive', 'failed']
+      retries: 50
+      delay: 5
+      changed_when: false
+      when: network_guard_timer.stat.exists and not ansible_check_mode
+
+    - name: Remove managed files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/network-guard.timer
+        - /etc/systemd/system/network-guard.service
+        - /etc/network-guard.json
+        - /usr/local/sbin/network-guard
+      register: network_guard_removed
+
+    - name: Reload unit definitions
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: network_guard_removed.changed and not ansible_check_mode
+
+- name: Defer automatic networkd restart during upgrades
+  ansible.builtin.copy:
+    dest: /etc/needrestart/conf.d/90-network-guard.conf
+    mode: '0644'
+    content: |
+      $nrconf{override_rc}{qr(^systemd-networkd(?:\.service)?$)} = 0;
+      1;
+    validate: /usr/bin/perl -c %s
+  when: network_guard_enabled and network_guard_probe.rc == 0 and network_guard_defer_networkd
+
+- name: Remove managed needrestart override
+  ansible.builtin.file:
+    path: /etc/needrestart/conf.d/90-network-guard.conf
+    state: absent
+  when: not network_guard_enabled or (network_guard_probe.rc == 0 and not network_guard_defer_networkd)

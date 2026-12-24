@@ -1,0 +1,7 @@
+---
+network_guard_enabled: true
+network_guard_interfaces: auto
+network_guard_grace_seconds: 10
+network_guard_cooldown_seconds: 300
+network_guard_defer_networkd: false
+network_guard_skip_unsupported: false

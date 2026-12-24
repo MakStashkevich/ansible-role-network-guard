@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically check static IPv4 configuration
+
+[Timer]
+OnBootSec=90s
+OnUnitInactiveSec=60s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
